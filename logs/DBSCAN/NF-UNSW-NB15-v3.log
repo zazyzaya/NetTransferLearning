@@ -1,0 +1,3 @@
+unsw: 2023 clusters, 1.8% noise | homog 0.806  compl 0.052  NMI 0.097  ARI 0.006  Cramer's V 0.614 
+unsw: 2023 clusters, 1.8% noise | homog 0.806  compl 0.052  NMI 0.097  ARI 0.006  Cramer's V 0.614 | Runtime 78.213s
+unsw: 18 clusters, 0.1% noise | homog 0.747  compl 0.223  NMI 0.344  ARI 0.236  Cramer's V 0.419 | Runtime 95.458s

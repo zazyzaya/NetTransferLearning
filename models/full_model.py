@@ -3,65 +3,65 @@ from torch import nn
 
 from models.rel_graph_embedder import RelGraphEmbedder
 from models.node_embedder import NodeAttnEncoder
+from to_relation_graph import build_relgraph
 
 class Embedder(nn.Module): 
     def __init__(self, rel_size, rel_layers, node_kwargs=dict(), rel_kwargs=dict(), device='cpu', window=60*60):
         super().__init__()
 
         self.rel = RelGraphEmbedder(rel_size, rel_layers, device=device, **rel_kwargs)
-        self.node = NodeAttnEncoder(rel_size, **node_kwargs)
+        self.node = NodeAttnEncoder(rel_size, **node_kwargs).to(device)  
         self.cls = nn.Linear(self.node.out_dim*2 + rel_size, 1, device=device)
         self.loss = nn.BCEWithLogitsLoss()
         
         self.window = window 
         self.device = device
 
-    def encode(self, g, batch, times, corrupt_src=False, corrupt_dst=False): 
-        if not corrupt_dst and not corrupt_dst: 
-            nodes = torch.cat([
-                g.edge_index[0][batch], 
-                g.edge_index[1][batch]
-            ], dim=0)
+    def encode(self, g, inference_edges, inference_rels): 
+        rel_graph = build_relgraph(g.edge_index, g.edge_type, device=self.device)
+        rels = self.rel(rel_graph)
+        z = self.node.forward(rels, g, torch.arange(g.num_nodes))
 
-        elif corrupt_src: 
-            nodes = torch.cat([
-                torch.randint(0,g.num_nodes,batch.size(0), device=self.device), 
-                g.edge_index[1][batch]
-            ], dim=0)
+        # src | rel | dst
+        z = torch.cat([
+            z[inference_edges[0]], 
+            rels[inference_rels], 
+            z[inference_edges[1]]
+        ], dim=1)
 
-        else: 
-            nodes = torch.cat([
-                g.edge_index[0][batch],
-                torch.randint(0,g.num_nodes,batch.size(0), device=self.device)
-            ], dim=0)
-
-        times = times.repeat(2)
-
-        rels = self.rel(g.rel_graph)
-        z = self.node.forward(rels, g, nodes, times, window=self.window)
-
-        z = torch.cat([z[:batch.size(0)], rels[g.edge_preds], z[batch.size(0):]])
         return z
 
-    def predict(self, g, batch, times, corrupt_src=False, corrupt_dst=False): 
-        z = self.encode(g, batch, times, corrupt_src, corrupt_dst)
+    def predict(self, g, inference_edges, inference_rels): 
+        z = self.encode(g, inference_edges, inference_rels,)
         return self.cls(z)
 
-    def forward(self, g, batch, times): 
+    def forward(self, g_ref, g_pred): 
         '''
         Input: 
-            g: the full graph 
-            batch: list of edge ids we're training on 
-            times: timestamp of each edge 
+            g_ref: graph we use to create relation graph and run inference
+            g_pred: using embeddings from g_ref, predict edges in g_pred
         '''
-        pos = self.predict(g, batch, times) 
-        neg = torch.cat([
-            self.predict(g, batch, times, corrupt_src=True),
-            self.predict(g, batch, times, corrupt_dst=True)
+        inference_edges = g_pred.edge_index 
+        inference_rels = g_pred.edge_type 
+
+        n = g_pred.edge_index.size(1)
+        corrupt_head = torch.stack([
+            torch.randint(0, g_pred.num_nodes, (n,), device=self.device),
+            g_pred.edge_index[1]
+        ])
+        corrupt_tail = torch.stack([
+            g_pred.edge_index[0],
+            torch.randint(0, g_pred.num_nodes, (n,), device=self.device)
         ])
 
-        y_hat = torch.cat([pos, neg])
-        y = torch.cat([torch.ones_like(pos), torch.zeros_like(neg)])
+        in_edges = torch.cat([
+            inference_edges, corrupt_head, corrupt_tail
+        ], dim=1)
+        in_rels = inference_rels.repeat(3)
+        
+        y_hat = self.predict(g_ref, in_edges, in_rels)
+        y = torch.ones_like(y_hat)
+        y[:n] = g_pred.y[:,None]
 
         return self.loss(y_hat, y)
 

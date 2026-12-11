@@ -4,14 +4,7 @@ import ipaddress
 import numpy as np
 import pandas as pd
 
-# Dir names
-HOME = '/raid1_12tb/datasets/NetFlows'
-DATASETS = {
-    'unsw': 'NF-UNSW-NB15-v3',
-    'botnet': 'NF-BoT-IoT-v3',
-    'iot': 'NF-ToN-IoT-v3',
-    'cic': 'NF-CICIDS2018-v3'
-}
+from common import HOME, DATASETS
 
 # Datasets all have same labels for these things
 SRC = 'IPV4_SRC_ADDR'

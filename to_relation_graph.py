@@ -2,14 +2,10 @@ import torch
 from torch_geometric.data import Data 
 from torch_geometric.utils import scatter
 
-from preprocess_data import DATASETS
-
 def build_relgraph(ei, edge_estimates, num_nodes=None, num_rels=None, device='cpu'):
     ei = ei.to(device) 
     edge_estimates = edge_estimates.to(device) 
 
-    # Lowest is -1 for "noise" but just make everything between 0-k
-    edge_estimates = edge_estimates + 1
     rel_tuples = torch.cat([ei, edge_estimates[None, :]])
     uq_edges = rel_tuples.unique(dim=1)
 
@@ -78,18 +74,3 @@ def build_relgraph(ei, edge_estimates, num_nodes=None, num_rels=None, device='cp
     )
 
     return rel_graph
-
-def load(gname, edge_est_method='DBSCAN', force=False): 
-    gname = DATASETS[gname]
-    
-    g = torch.load(f'data/{gname}.pt', weights_only=False)
-    if hasattr(g, 'rel_graph') and not force:
-        return g 
-    
-    ef = torch.load(f'data/edge_estimates/{edge_est_method}-{gname}.pt', weights_only=False)
-    rel_graph = build_relgraph(g.edge_index, ef, device=0)
-    
-    g.rel_graph = rel_graph
-    g.edge_preds = ef 
-    torch.save(g, f'data/{gname}.pt')
-    return g 

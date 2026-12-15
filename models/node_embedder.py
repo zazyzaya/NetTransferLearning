@@ -141,6 +141,21 @@ class NodeEdgeIndex:
         if num_nodes is None:
             num_nodes = int(edge_index.max()) + 1 if E else 0
 
+        # [range checks 2026-12-15] On a GPU an out-of-range index is only
+        # reported later, at some unrelated line, as "device-side assert
+        # triggered". Check here and say what is wrong instead.
+        num_nodes = int(num_nodes)
+        self.max_rel = int(edge_rel.max()) if E else -1
+        if E:
+            if int(edge_index.min()) < 0 or int(edge_index.max()) >= num_nodes:
+                raise ValueError(
+                    'edge_index has node ids in [%d, %d] but num_nodes is %d'
+                    % (int(edge_index.min()), int(edge_index.max()), num_nodes))
+            if int(edge_rel.min()) < 0:
+                raise ValueError(
+                    'Relation ids must be >= 0 but the smallest is %d. Did the '
+                    'DBSCAN noise label (-1) miss its +1 shift?' % int(edge_rel.min()))
+
         self.num_nodes = num_nodes
         self.num_edges = E
         self.src, self.dst = edge_index[0], edge_index[1]
@@ -256,6 +271,8 @@ class NodeAttnEncoder(nn.Module):
         self.max_neighbors = max_neighbors
         self.sample = sample
         self.direction = direction
+        self.d_model = d_model
+        self.out_dim = out_dim      # [2026-12-15] Isaiah's addition, kept
         self.time_attr = time_attr
         self.rel_attr = rel_attr
         self._cache = None      # (edge_index, edge_rel, time, NodeEdgeIndex)
@@ -276,7 +293,6 @@ class NodeAttnEncoder(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.out = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, out_dim))
-        self.out_dim = out_dim
 
     # ------------------------------------------------------------------
     def index(self, data, edge_rel=None):
@@ -342,6 +358,11 @@ class NodeAttnEncoder(nn.Module):
         adj = self.index(data, edge_rel)
         nodes = torch.as_tensor(nodes, device=adj.device).view(-1)
         B = nodes.numel()
+        # [range checks 2026-12-15]
+        if B and (int(nodes.min()) < 0 or int(nodes.max()) >= adj.num_nodes):
+            raise IndexError(
+                'nodes has ids in [%d, %d] but the graph has %d nodes'
+                % (int(nodes.min()), int(nodes.max()), adj.num_nodes))
         if exclude_eid is not None:
             exclude_eid = torch.as_tensor(exclude_eid, device=adj.device).view(-1)
 
@@ -413,8 +434,18 @@ class NodeAttnEncoder(nn.Module):
             rel = adj.edge_rel[eid]
         else:
             rel = eid
+        # [range checks 2026-12-15] the relation table must have a row for
+        # every relation id in this graph
+        R = rel_emb.size(0)
+        n_base = R // 2 if self.direction == 'inverse' else R
+        if adj.max_rel >= n_base:
+            raise IndexError(
+                'The graph has relation id %d, but rel_emb has %d rows, which '
+                'leaves room for base relation ids 0..%d%s.'
+                % (adj.max_rel, R, n_base - 1,
+                   ' (first half base, second half inverse)'
+                   if self.direction == 'inverse' else ''))
         if self.direction == 'inverse':
-            n_base = rel_emb.size(0) // 2
             rel = rel + is_in.long() * n_base
 
         tok = self.in_proj(rel_emb[rel])                        # (B,L,d)
@@ -429,8 +460,232 @@ class NodeAttnEncoder(nn.Module):
         if self.deg_proj is not None:
             cls = cls + self.deg_proj(torch.log1p(count.to(tok.dtype)))
 
+        if B == 0:      # [2026-12-15] empty batch: the transformer cannot take it
+            return tok.new_zeros((0, self.out_dim))
+
         x = torch.cat([cls[:, None], tok], dim=1)               # (B,1+L,d)
         # True = ignore. [CLS] is never masked, so no row is fully masked
         pad = torch.cat([valid.new_zeros(B, 1), ~valid], dim=1)
         x = self.encoder(x, src_key_padding_mask=pad)
         return self.out(x[:, 0])
+
+
+# ----------------------------------------------------------------------
+# Self-test on a toy graph
+# ----------------------------------------------------------------------
+def _self_test():
+    torch.manual_seed(0)
+    N, E, n_base, d = 30, 600, 5, 16
+    R = 2 * n_base
+
+    ei = torch.randint(0, N - 2, (2, E))        # nodes N-2, N-1 have no edges
+    ei[:, :200] = torch.tensor([[0], [1]])      # node 0: 200+ out, node 1: 200+ in
+    rel = torch.randint(0, n_base, (E,))
+    ts = torch.randint(0, 1000, (E,)).double() + 1.7e12     # ms-epoch sized
+    adj = NodeEdgeIndex(ei, rel, ts, num_nodes=N)
+
+    def brute(node, t=None, window=None, inclusive=False):
+        keep = torch.ones(E, dtype=torch.bool)
+        if t is not None:
+            keep &= (ts <= t) if inclusive else (ts < t)
+            if window is not None:
+                keep &= ts >= t - window
+        out = set(torch.nonzero(keep & (ei[0] == node)).view(-1).tolist())
+        inn = set(torch.nonzero(keep & (ei[1] == node)).view(-1).tolist())
+        return out, inn
+
+    nodes = torch.arange(N)
+    tq = torch.randint(0, 1000, (N,)).double() + 1.7e12
+
+    # 1) Lookup is exact when nothing is capped
+    big = NodeAttnEncoder(d, max_neighbors=10_000)
+    for sample in ('uniform', 'recent'):
+        big.sample = sample
+        for t, w, inc in ((None, None, False), (tq, None, False),
+                          (tq, 100.0, False), (tq, 100.0, True)):
+            g = big.gather(adj, nodes, t, w, inclusive=inc)
+            for b in range(N):
+                o, i = brute(b, None if t is None else t[b].item(), w, inc)
+                v = g['valid'][b]
+                got_o = g['eid'][b][v & ~g['is_in'][b]].tolist()
+                got_i = g['eid'][b][v & g['is_in'][b]].tolist()
+                assert sorted(got_o) == sorted(o) and sorted(got_i) == sorted(i)
+                assert g['count'][b].tolist() == [len(o), len(i)]
+                if t is not None and not inc:       # nothing from the future
+                    assert (ts[g['eid'][b][v]] < t[b]).all()
+    print('ok  lookup matches brute force (all / before t / window / inclusive)')
+
+    # 2) Capping: no repeats, only legal edges, true count is kept
+    for sample in ('uniform', 'recent'):
+        for train in (True, False):
+            enc = NodeAttnEncoder(d, max_neighbors=8, sample=sample).train(train)
+            g = enc.gather(adj, nodes, tq, 500.0)
+            assert g['eid'].shape[1] <= 16
+            for b in range(N):
+                o, i = brute(b, tq[b].item(), 500.0)
+                v = g['valid'][b]
+                got = g['eid'][b][v].tolist()
+                got_o = g['eid'][b][v & ~g['is_in'][b]].tolist()
+                got_i = g['eid'][b][v & g['is_in'][b]].tolist()
+                assert len(set(got_o)) == len(got_o) and len(set(got_i)) == len(got_i)
+                assert set(got_o) <= o and set(got_i) <= i
+                assert len(got_o) == min(8, len(o)) and len(got_i) == min(8, len(i))
+                assert g['count'][b].tolist() == [len(o), len(i)]
+            if sample == 'recent':      # really the latest ones
+                o, _ = brute(0, tq[0].item(), 500.0)
+                v = g['valid'][0] & ~g['is_in'][0]
+                kth = sorted(ts[list(o)].tolist())[-int(v.sum())]
+                assert (ts[g['eid'][0][v]] >= kth).all()
+    print('ok  capping (uniform + recent): subset, no repeats, counts kept')
+
+    # 3) Shapes, isolated nodes, eval determinism
+    table = nn.Parameter(torch.randn(R, d))
+    enc = NodeAttnEncoder(d, out_dim=24, max_neighbors=8, use_time=True)
+    out = enc(table, adj, nodes, tq, 200.0)
+    assert out.shape == (N, 24) and torch.isfinite(out).all()
+    enc.eval()
+    a, b = enc(table, adj, nodes, tq, 200.0), enc(table, adj, nodes, tq, 200.0)
+    assert torch.equal(a, b)
+    out_all = enc(table, adj, nodes)                # no time at all
+    assert out_all.shape == (N, 24) and torch.isfinite(out_all).all()
+    assert torch.allclose(out_all[-1], out_all[-2])         # both edgeless
+    early = enc(table, adj, nodes, ts.min(), None)          # nothing before t
+    assert torch.allclose(early, out_all[-1].expand(N, -1), atol=1e-6)
+    print('ok  shapes, edgeless nodes finite, eval deterministic')
+
+    # 4) Padding really is masked: junk relation rows in padded slots and a
+    #    different batch composition (hence different padding) change nothing
+    enc = NodeAttnEncoder(d, max_neighbors=10_000).eval()
+    full = enc(table, adj, nodes, tq, 300.0)
+    alone = torch.cat([enc(table, adj, nodes[b:b + 1], tq[b:b + 1], 300.0) for b in range(N)])
+    assert torch.allclose(full, alone, atol=1e-5)
+    print('ok  padding masked (batched == one node at a time)')
+
+    # 5) Future edges cannot influence the output
+    rel2, ts2 = rel.clone(), ts
+    t0 = torch.full((N,), 500.0).double() + 1.7e12
+    future = ts >= t0[0]
+    rel2[future] = torch.randint(0, n_base, (int(future.sum()),))
+    adj2 = NodeEdgeIndex(ei, rel2, ts2, num_nodes=N)
+    assert (rel2 != rel).any()
+    assert torch.allclose(enc(table, adj, nodes, t0), enc(table, adj2, nodes, t0), atol=1e-6)
+    assert not torch.allclose(enc(table, adj, nodes), enc(table, adj2, nodes), atol=1e-6)
+    print('ok  changing edges at/after t leaves the output unchanged')
+
+    # 6) exclude_eid
+    ex = torch.arange(N - 2)                    # edge b for node ei[0, b]
+    ex_nodes = ei[0, ex]
+    g = enc.gather(adj, ex_nodes, exclude_eid=ex)
+    g0 = enc.gather(adj, ex_nodes)
+    assert not ((g['eid'] == ex[:, None]) & g['valid']).any()
+    self_loop = ei[0, ex] == ei[1, ex]
+    assert torch.equal(g0['count'][:, 0] - g['count'][:, 0], torch.ones_like(ex))
+    assert torch.equal(g0['count'][:, 1] - g['count'][:, 1], self_loop.long())
+    print('ok  exclude_eid hides the edge and fixes the count')
+
+    # 7) Gradients reach the relation table, through both directions
+    for direction in ('inverse', 'marker'):
+        enc = NodeAttnEncoder(d, max_neighbors=8, direction=direction)
+        tab = nn.Parameter(torch.randn(R, d))
+        derived = torch.tanh(tab) * 2           # stands in for RelGraphEmbedder
+        enc(derived, adj, nodes, tq, 500.0).sum().backward()
+        rows = tab.grad.abs().sum(1) > 0
+        if direction == 'inverse':
+            assert rows.all()                   # base and inverse rows
+        else:
+            assert rows[:n_base].all() and not rows[n_base:].any()
+        assert all(p.grad is not None for p in enc.parameters())
+    print('ok  gradients flow into the relation table')
+
+    # 8) Static graph (no times) and integer times
+    adj_s = NodeEdgeIndex(ei, rel, None, num_nodes=N)
+    assert enc(table, adj_s, nodes).shape == (N, d)
+    try:
+        enc(table, adj_s, nodes, tq)
+        raise AssertionError('expected an error')
+    except ValueError:
+        pass
+    adj_i = NodeEdgeIndex(ei, rel, ts.long(), num_nodes=N)
+    enc.eval()
+    a = enc(table, adj_i, nodes, tq.long(), 500)
+    b = enc(table, adj, nodes, tq, 500.0)
+    assert torch.allclose(a, b, atol=1e-6)
+    print('ok  static graph and integer timestamps')
+
+    # 9) A hub with 2M flows costs the same as any other node
+    E_big = 2_000_000
+    ei_b = torch.stack([torch.zeros(E_big, dtype=torch.long), torch.randint(1, 1000, (E_big,))])
+    adj_b = NodeEdgeIndex(ei_b, torch.randint(0, n_base, (E_big,)), torch.rand(E_big).double())
+    enc = NodeAttnEncoder(d, max_neighbors=32)
+    g = enc.gather(adj_b, torch.tensor([0, 1]), torch.tensor([0.9, 0.9]), 0.5)
+    assert g['eid'].shape == (2, 64) and g['count'][0, 0] > 900_000
+    tsel = adj_b.t[g['eid'][0][g['valid'][0]]]
+    assert (tsel < 0.9).all() and (tsel >= 0.4).all()
+    assert enc(table, adj_b, torch.tensor([0, 1]), 0.9, 0.5).shape == (2, d)
+    print('ok  2M-edge hub: %d edges in window, %d used' % (g['count'][0, 0], g['valid'][0].sum()))
+
+    # 10) The real interface: a torch_geometric Data shaped like preprocess_data's
+    try:
+        from torch_geometric.data import Data
+    except ImportError:
+        print('--  torch_geometric not installed, Data test skipped')
+    else:
+        ts_i = ts.long()
+        data = Data(edge_index=ei, ts=ts_i - 5, ts_end=ts_i,
+                    edge_attr=torch.randn(E, 7), y=torch.zeros(E, dtype=torch.long),
+                    num_nodes=N)
+        enc = NodeAttnEncoder(d, max_neighbors=8).eval()
+        ref = enc(table, NodeEdgeIndex(ei, rel, ts_i, num_nodes=N), nodes, tq.long(), 500)
+        try:
+            enc(table, data, nodes, tq.long(), 500)
+            raise AssertionError('expected an error')
+        except ValueError:
+            pass                                    # no relation ids yet
+        a = enc(table, data, nodes, tq.long(), 500, edge_rel=rel)
+        idx = enc._cache[3]
+        enc(table, data, nodes, tq.long(), 500, edge_rel=rel)
+        assert enc._cache[3] is idx                 # reused, not rebuilt
+        data.edge_type = rel
+        b = enc(table, data, nodes, tq.long(), 500)
+        assert torch.allclose(a, ref) and torch.allclose(b, ref)
+        assert idx.ptr['out'].shape == (N + 1,) and idx.eid['out'].shape == (E,)
+        data2 = data.clone()                        # new tensors -> rebuilt
+        enc(table, data2, nodes, tq.long(), 500)
+        assert enc._cache[3] is not idx
+        enc_ts = NodeAttnEncoder(d, max_neighbors=8, time_attr='ts').eval()
+        enc_ts.load_state_dict(enc.state_dict())
+        assert not torch.allclose(enc_ts(table, data, nodes, tq.long(), 500), ref)
+        print('ok  takes a torch_geometric Data directly (edge_type attr or edge_rel=)')
+
+    # 11) Out-of-range inputs give a readable error instead of a bad index
+    enc = NodeAttnEncoder(d)
+    for bad in (lambda: NodeEdgeIndex(ei, rel - 1, ts, num_nodes=N),        # -1 = unshifted noise
+                lambda: NodeEdgeIndex(ei, rel, ts, num_nodes=N - 5),        # node id too big
+                lambda: enc(table, adj, torch.tensor([N])),                 # unknown node
+                lambda: enc(table[:R - 2], adj, nodes)):                    # table too small
+        try:
+            bad()
+            raise AssertionError('expected an error')
+        except (ValueError, IndexError):
+            pass
+    print('ok  out-of-range node / relation ids raise clear errors')
+
+    # 12) No-neighbour cases: a graph where nearly every node is isolated
+    #     (like one hour cut out of a big graph), one with no out- or
+    #     in-edges for the whole batch, and an empty batch
+    sub = NodeEdgeIndex(ei[:, :3], rel[:3], ts[:3], num_nodes=10_000)
+    out = enc(table, sub, torch.arange(10_000))
+    assert out.shape == (10_000, d) and torch.isfinite(out).all()
+    out = enc(table, sub, torch.tensor([1, 5, 9_999]))      # node 1 only has in-edges
+    assert out.shape == (3, d) and torch.isfinite(out).all()
+    out = enc(table, sub, torch.tensor([5, 9_999]), ts[:2], 10.0)
+    assert out.shape == (2, d) and torch.isfinite(out).all()
+    out.sum().backward()
+    assert enc(table, sub, torch.empty(0, dtype=torch.long)).shape == (0, d)
+    print('ok  isolated nodes, empty directions and empty batch')
+
+    print('All tests passed.')
+
+
+if __name__ == '__main__':
+    _self_test()

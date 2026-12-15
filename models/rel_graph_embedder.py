@@ -6,7 +6,7 @@ from torch_geometric.utils import scatter
 # Untagged lines are unchanged from the original.
 
 class RelGraphEmbedder(nn.Module): 
-    def __init__(self, emb_dim, layers, device='cpu'):
+    def __init__(self, emb_dim, layers=4, device='cpu'):
         super().__init__()
 
         self.emb_dim = emb_dim

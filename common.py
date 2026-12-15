@@ -29,6 +29,7 @@ def load(gname, edge_est_method='DBSCAN'):
     # Edges marked as noise are set to -1. This keeps labels between 0-k
     ef = ef + 1
     g.edge_type = ef 
+    g.num_base = int(ef.max()) + 1
     return g 
 
 def partition(g, chunk_len=60*60*1000):
@@ -39,3 +40,21 @@ def partition(g, chunk_len=60*60*1000):
 
     # This is a cool function. I never knew data objects could do this
     return [g.edge_subgraph(idx) for idx in order.split(counts.tolist())]
+
+# ---- AI (Claude, 2026-12-11) ------------------------------------------------
+# Attributes the Embedder actually reads. edge_attr (~200 float32 columns) is
+# by far the biggest tensor and the model never touches it, so it should not
+# ride along to the GPU in every window.
+MODEL_ATTRS = ('edge_index', 'edge_type', 'ts', 'ts_end', 'y', 'y_raw', 'num_base')
+
+def slim(g, keep=MODEL_ATTRS):
+    '''Copy of g with only `keep` (plus num_nodes, label_names). Shares tensors.'''
+    from torch_geometric.data import Data
+    out = Data(num_nodes=g.num_nodes)
+    for k in keep:
+        if k in g:
+            out[k] = g[k]
+    if 'label_names' in g:
+        out.label_names = g.label_names
+    return out
+# ---- AI: end ----------------------------------------------------------------

@@ -2,7 +2,7 @@ import torch
 from torch_geometric.data import Data 
 from torch_geometric.utils import scatter
 
-def build_relgraph(ei, edge_estimates, num_nodes=None, num_rels=None, device='cpu'):
+def build_relgraph(ei, edge_estimates, num_nodes=None, num_base=None, device='cpu'):
     ei = ei.to(device) 
     edge_estimates = edge_estimates.to(device) 
 
@@ -11,7 +11,7 @@ def build_relgraph(ei, edge_estimates, num_nodes=None, num_rels=None, device='cp
 
     # Create graph of relations from src <- dst
     inv_edges = uq_edges[[1,0,2]] # Makes a copy
-    inv_edges[2] += inv_edges[2].max() + 1
+    inv_edges[2] += num_base + 1
     uq_edges = torch.cat([uq_edges, inv_edges], dim=1)
 
     edge_index, edge_type = uq_edges[:2], uq_edges[2:]
@@ -19,8 +19,7 @@ def build_relgraph(ei, edge_estimates, num_nodes=None, num_rels=None, device='cp
     # Infer if not provided
     if num_nodes is None: 
         num_nodes = edge_index.max()+1 
-    if num_rels is None: 
-        num_rels = edge_type.max()+1
+    num_rels = 2 * num_base
 
     # Copied from ULTRA code
     Eh = torch.vstack([edge_index[0], edge_type]).T.unique(dim=0)  # (num_edges, 2)
